@@ -1,0 +1,30 @@
+{
+  "name": "farmbus",
+  "version": "1.0.0",
+  "description": "Local durable pub/sub message bus for render-farm node state (TypeScript + Node.js + SQLite)",
+  "main": "dist/src/index.js",
+  "types": "dist/src/index.d.ts",
+  "bin": {
+    "farmbus": "dist/src/cli.js"
+  },
+  "files": [
+    "dist/src",
+    "README.md",
+    "fixtures"
+  ],
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "clean": "node -e \"require('fs').rmSync('dist',{recursive:true,force:true})\"",
+    "test": "npm run build && node --no-warnings --test --test-concurrency=1 --test-reporter=spec dist/test/*.test.js",
+    "serve": "node --no-warnings dist/src/cli.js serve --data-dir ./data",
+    "demo": "node --no-warnings fixtures/demo.cjs"
+  },
+  "engines": {
+    "node": ">=22.16"
+  },
+  "license": "MIT",
+  "devDependencies": {
+    "@types/node": "22.20.7",
+    "typescript": "5.9.3"
+  }
+}
