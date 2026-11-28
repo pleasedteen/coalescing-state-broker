@@ -94,9 +94,40 @@ acknowledged progress all come back from SQLite. `synchronous = NORMAL` in WAL
 mode means the most recent commit can only be lost if the *operating system*
 crashes, not if the process is killed.
 
-A lock file (`.farmbus.lock`) in the data directory prevents two brokers from
-opening the same database at once; a lock left by a dead process on the same
-host is detected and reclaimed.
+A lock file (`.farmbus.lock`) in the data directory records the current owner;
+a lock left by a dead process is reclaimed. Ownership itself is arbitrated by
+an OS-level exclusive lock on a sidecar SQLite file (`farmbus.guard`), which
+the kernel releases when the owning process exits for any reason — including
+`SIGKILL`. That makes the guard immune to PID reuse: if several processes race
+to take over a killed broker's data directory, exactly one wins, and a loser
+fails with `DATA_DIR_LOCKED` before it can touch the winner's lock record,
+endpoint file or socket. A broker that is still alive keeps the directory
+exclusively.
+
+When a takeover happens, the new broker resumes the original subscriptions,
+publish order and confirmed progress. A version that was leased but not
+confirmed is handed out again with its original `seq` and body under a fresh
+token; the token from before the restart can no longer confirm it.
+
+### Startup failures stay isolated
+
+Startup acquires resources in order and, on any failure, releases only what
+that attempt acquired — the data directory, any pre-existing file or a live
+service is left untouched, and once the fault is cleared the same entry point
+can be retried immediately:
+
+- The data directory comes first. If it is owned by a live broker, `serve`
+  throws `DATA_DIR_LOCKED` without opening the socket or writing the endpoint
+  file.
+- A custom socket path (`--socket` / `socketPath`) that is a regular file,
+  directory or other non-socket object is never unlinked: startup fails with
+  `SOCKET_IN_USE` and the file is preserved. A path still served by a live
+  broker is also refused, leaving that broker running. Only a socket with no
+  listener (a crashed broker's leftover) is safely replaced.
+- If a later listener or the endpoint-file write fails, everything this
+  attempt created is torn down: the socket, the endpoint descriptor and the
+  data-directory guard are released, and a retry at the original entry point
+  succeeds as soon as the fault is removed.
 
 ### Sharing bodies and bounded disk usage
 
@@ -153,7 +184,7 @@ clients (or several from one process) operate concurrently without interfering.
 Every error is a `BusError` with a stable `code`: `SUBSCRIPTION_NOT_FOUND`,
 `LEASE_NOT_FOUND`, `LEASE_EXPIRED`, `LEASE_TOKEN_MISMATCH`,
 `LEASE_SEQ_MISMATCH`, `BODY_TOO_LARGE`, `INVALID_PARAMS`, `UNKNOWN_OP`,
-`DATA_DIR_LOCKED`, `CLIENT_CLOSED`, …
+`DATA_DIR_LOCKED`, `SOCKET_IN_USE`, `CLIENT_CLOSED`, …
 
 ### Wire protocol
 
@@ -170,7 +201,8 @@ data/
   farmbus.sqlite      all state (WAL mode)
   farmbus.sock        unix socket (while a broker runs)
   farmbus.endpoint.json  transport + pid of the running broker
-  farmbus.lock        single-writer guard
+  farmbus.lock        human-readable record of the current owner
+  farmbus.guard       OS-level ownership lock (released by the kernel on exit)
 ```
 
 Tables: `counters` (the publish sequence), `bodies` (one row per stored
@@ -192,6 +224,14 @@ covers:
   publishes, subscriptions, boundaries and acked progress recover; unacked
   versions are re-delivered with identical body and seq; the publish counter
   never restarts; the lock guard and stale-lock reclaim.
+- `test/takeover.test.ts` — concurrent restarters race for a killed broker's
+  data directory and exactly one wins, even when the leftover record names a
+  recycled PID; a loser never rewrites the lease or removes the winner's
+  resources; the new broker resumes subscriptions, publish order and progress,
+  re-leases unacked versions by original seq/body and rejects the old token;
+  startup failures (a custom socket path holding a regular file or a live
+  service, a failed endpoint registration, a partially bound TCP port) release
+  only their own resources and can be retried at the original entry point.
 - `test/reclaim.test.ts` — reclaim keeps exactly what is claimable or
   re-deliverable, shares bodies, and keeps the data directory flat across
   hundreds of publishes with an offline consumer.

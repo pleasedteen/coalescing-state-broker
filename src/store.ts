@@ -1,10 +1,10 @@
 import { DatabaseSync } from 'node:sqlite';
 import type { SQLOutputValue } from 'node:sqlite';
 import { randomUUID } from 'node:crypto';
-import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { BusError } from './errors';
+import { errorMessage, BusError } from './errors';
 import { directoryBytes } from './fsutil';
 import type {
   AckResult,
@@ -33,6 +33,7 @@ const DEFAULT_SWEEP_EVERY = 64;
 const MIN_LEASE_MS = 1;
 const MAX_LEASE_MS = 24 * 60 * 60 * 1000;
 const LOCK_FILE = 'farmbus.lock';
+const GUARD_FILE = 'farmbus.guard';
 const SCHEMA_VERSION = '1';
 
 const SCHEMA = `
@@ -125,6 +126,9 @@ export class Store {
   readonly maxBodyBytes: number;
   private readonly db: DatabaseSync;
   private readonly lockPath: string;
+  private readonly guardPath: string;
+  private readonly ownerNonce: string;
+  private guard: DatabaseSync | null = null;
   private readonly sweepEvery: number;
   private publishesSinceSweep = 0;
   private closed = false;
@@ -139,13 +143,23 @@ export class Store {
     }
     mkdirSync(this.dataDir, { recursive: true });
     this.lockPath = path.join(this.dataDir, LOCK_FILE);
-    acquireLock(this.lockPath);
+    this.guardPath = path.join(this.dataDir, GUARD_FILE);
+    this.ownerNonce = randomUUID();
 
+    // The guard is authoritative: an OS-level exclusive SQLite lock that the
+    // kernel releases when this process dies, even on SIGKILL.  A losing
+    // process fails here, before it can touch the owner's lock record,
+    // endpoint file or socket.
+    this.guard = acquireGuard(this.guardPath);
+
+    let db: DatabaseSync | null = null;
     try {
-      this.db = new DatabaseSync(path.join(this.dataDir, 'farmbus.sqlite'), {
+      writeLockRecord(this.lockPath, this.ownerNonce);
+      db = new DatabaseSync(path.join(this.dataDir, 'farmbus.sqlite'), {
         timeout: 5_000,
         enableForeignKeyConstraints: true,
       });
+      this.db = db;
       this.ensureIncrementalVacuum();
       this.db.exec('PRAGMA journal_mode = WAL');
       // NORMAL is durable across process crashes (including SIGKILL); only an
@@ -160,7 +174,19 @@ export class Store {
       this.seedMeta();
       this.invalidateLeasesOnBoot();
     } catch (error) {
-      releaseLock(this.lockPath);
+      // Release only what this attempt acquired; closing the half-open
+      // database first, then the guard, keeps the teardown atomic from the
+      // point of view of a competing process.
+      if (db) {
+        try {
+          db.close();
+        } catch {
+          // Already closed.
+        }
+      }
+      removeLockRecordIfOurs(this.lockPath, this.ownerNonce);
+      releaseGuard(this.guard);
+      this.guard = null;
       throw error;
     }
   }
@@ -178,7 +204,14 @@ export class Store {
       }
       this.db.close();
     } finally {
-      releaseLock(this.lockPath);
+      // Delete the lock record only if it is still ours, then drop the OS-level
+      // guard.  A process that lost the race never reached here with a guard.
+      try {
+        removeLockRecordIfOurs(this.lockPath, this.ownerNonce);
+      } finally {
+        releaseGuard(this.guard);
+        this.guard = null;
+      }
     }
   }
 
@@ -711,55 +744,80 @@ function safeRollback(db: DatabaseSync): void {
   }
 }
 
-interface LockContents {
+interface LockRecord {
   pid: number;
   host: string;
   startedAt: number;
+  nonce: string;
 }
 
-function acquireLock(lockPath: string): void {
-  for (let attempt = 0; attempt < 2; attempt += 1) {
-    try {
-      const payload: LockContents = { pid: process.pid, host: os.hostname(), startedAt: Date.now() };
-      writeFileSync(lockPath, JSON.stringify(payload), { flag: 'wx' });
-      return;
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error;
-      if (!lockIsStale(lockPath)) {
-        throw new BusError(
-          'DATA_DIR_LOCKED',
-          `data directory is already in use (lock file ${lockPath})`,
-        );
-      }
-      rmSync(lockPath, { force: true });
-    }
-  }
-  throw new BusError('DATA_DIR_LOCKED', `could not acquire lock ${lockPath}`);
-}
-
-function lockIsStale(lockPath: string): boolean {
-  if (!existsSync(lockPath)) return true;
-  let parsed: LockContents;
+/**
+ * Takes an OS-level exclusive lock on a sidecar SQLite file.  SQLite's lock is
+ * held by the file descriptor and released by the kernel when the process
+ * exits for any reason (including SIGKILL), so it can never be fooled by PID
+ * reuse the way a "is this pid alive?" check can.  Contention fails
+ * immediately (busy_timeout = 0) rather than waiting.
+ *
+ * The transaction is held (and never committed) for the lifetime of the
+ * store; the guard database therefore stays empty.
+ */
+function acquireGuard(guardPath: string): DatabaseSync {
+  let guard: DatabaseSync;
   try {
-    parsed = JSON.parse(readFileSync(lockPath, 'utf8')) as LockContents;
-  } catch {
-    return true;
-  }
-  if (typeof parsed.pid !== 'number' || !Number.isInteger(parsed.pid) || parsed.pid <= 0) return true;
-  if (parsed.host !== os.hostname()) return false;
-  try {
-    process.kill(parsed.pid, 0);
-    return false;
+    guard = new DatabaseSync(guardPath, { timeout: 0 });
   } catch (error) {
-    return (error as NodeJS.ErrnoException).code === 'ESRCH';
+    throw new BusError(
+      'DATA_DIR_LOCKED',
+      `could not open ownership guard ${guardPath}: ${errorMessage(error)}`,
+    );
+  }
+  try {
+    guard.exec('PRAGMA busy_timeout = 0');
+    // BEGIN EXCLUSIVE takes SQLite's exclusive file lock immediately; a second
+    // connection (any process) gets SQLITE_BUSY instead of silently sharing.
+    guard.exec('BEGIN EXCLUSIVE');
+    return guard;
+  } catch (error) {
+    try {
+      guard.close();
+    } catch {
+      // Already gone.
+    }
+    throw new BusError(
+      'DATA_DIR_LOCKED',
+      `data directory is already owned by a live process (${errorMessage(error)})`,
+    );
   }
 }
 
-function releaseLock(lockPath: string): void {
+function releaseGuard(guard: DatabaseSync | null): void {
+  if (!guard) return;
   try {
-    const parsed = JSON.parse(readFileSync(lockPath, 'utf8')) as LockContents;
-    if (parsed.pid === process.pid) rmSync(lockPath, { force: true });
+    guard.close();
   } catch {
-    // Someone else owns (or cleared) it; leave it alone.
+    // Rolling back the empty transaction and closing is all that is needed;
+    // the OS releases the lock either way.
+  }
+}
+
+/** Writes the human-readable lock record, replacing a stale one atomically. */
+function writeLockRecord(lockPath: string, nonce: string): void {
+  const record: LockRecord = {
+    pid: process.pid,
+    host: os.hostname(),
+    startedAt: Date.now(),
+    nonce,
+  };
+  // We already hold the OS guard, so nobody else can be writing this file.
+  writeFileSync(lockPath, `${JSON.stringify(record)}\n`);
+}
+
+/** Removes the lock record only if it still carries this owner's nonce. */
+function removeLockRecordIfOurs(lockPath: string, nonce: string): void {
+  try {
+    const parsed = JSON.parse(readFileSync(lockPath, 'utf8')) as Partial<LockRecord>;
+    if (parsed.nonce === nonce) rmSync(lockPath, { force: true });
+  } catch {
+    // Missing or not ours: leave it alone.
   }
 }

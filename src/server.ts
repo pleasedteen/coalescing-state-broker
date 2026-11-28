@@ -1,4 +1,4 @@
-import { chmodSync, existsSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, lstatSync, rmSync, writeFileSync } from 'node:fs';
 import net from 'node:net';
 import path from 'node:path';
 import { BusError, errorMessage, isBusError } from './errors';
@@ -206,6 +206,60 @@ class Connection {
   }
 }
 
+/**
+ * Throws unless a unix socket may be bound at `socketPath`.  A regular file,
+ * directory or other non-socket object is never touched: the bind would fail
+ * and the owner's file must survive.  A socket that still accepts connections
+ * belongs to a live broker and is refused.  Only a socket with no listener
+ * (a crashed broker's leftover) is safe to remove.
+ */
+async function assertSocketPathBindable(socketPath: string): Promise<void> {
+  let stat: ReturnType<typeof lstatSync>;
+  try {
+    stat = lstatSync(socketPath);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return;
+    throw error;
+  }
+  if (!stat.isSocket()) {
+    throw new BusError(
+      'SOCKET_IN_USE',
+      `refusing to replace ${socketPath}: it exists and is not a unix socket`,
+    );
+  }
+  if (await socketIsLive(socketPath)) {
+    throw new BusError(
+      'SOCKET_IN_USE',
+      `refusing to replace ${socketPath}: a broker is already listening there`,
+    );
+  }
+  // A dead socket: safe to unlink before binding so bind() succeeds.
+  rmSync(socketPath, { force: true });
+}
+
+/** True if a process is accepting connections on the unix socket right now. */
+function socketIsLive(socketPath: string): Promise<boolean> {
+  return new Promise((resolve) => {
+    const probe = net.createConnection({ path: socketPath });
+    let settled = false;
+    const finish = (live: boolean): void => {
+      if (settled) return;
+      settled = true;
+      probe.destroy();
+      resolve(live);
+    };
+    probe.once('connect', () => finish(true));
+    probe.once('error', (error: NodeJS.ErrnoException) => {
+      // ECONNREFUSED / ENOENT mean nobody is listening; anything else is
+      // treated as live so we never clobber a working broker.
+      finish(error.code !== 'ECONNREFUSED' && error.code !== 'ENOENT');
+    });
+    // A live listener accepts into its backlog immediately, so a timeout means
+    // we cannot prove it is dead: refuse to touch it.
+    probe.setTimeout(1_000, () => finish(true));
+  });
+}
+
 function listen(server: net.Server, options: net.ListenOptions): Promise<number | null> {
   return new Promise((resolve, reject) => {
     const onError = (error: Error): void => {
@@ -225,11 +279,18 @@ function listen(server: net.Server, options: net.ListenOptions): Promise<number 
 
 /** Starts the broker inside the current process. */
 export async function serve(options: ServeOptions): Promise<RunningServer> {
+  // If the store cannot be opened this throws before anything is bound, so no
+  // socket or endpoint file is touched at all.
   const store = new Store(options.dataDir, options);
   const servers: net.Server[] = [];
   const connections = new Set<Connection>();
   let socketPath: string | null = null;
   let tcpPort: number | null = null;
+  const endpointPath = path.join(store.dataDir, 'farmbus.endpoint.json');
+  // Whether this call created each object, so cleanup never unlinks something
+  // it did not create (a loser must not touch the winner's resources).
+  let ownsSocket = false;
+  let ownsEndpoint = false;
 
   const makeServer = (): net.Server =>
     net.createServer((socket) => {
@@ -238,12 +299,56 @@ export async function serve(options: ServeOptions): Promise<RunningServer> {
       connections.add(connection);
     });
 
+  /** Closes everything this call opened and drops the ownership guard. */
+  const fullCleanup = async (): Promise<void> => {
+    for (const connection of connections) connection.destroy();
+    connections.clear();
+    await Promise.all(
+      servers.map(
+        (server) =>
+          new Promise<void>((resolve) => {
+            server.close(() => resolve());
+          }),
+      ),
+    );
+    if (ownsSocket && socketPath) {
+      try {
+        rmSync(socketPath, { force: true });
+      } catch {
+        // ignore
+      }
+    }
+    if (ownsEndpoint) {
+      try {
+        rmSync(endpointPath, { force: true });
+      } catch {
+        // ignore
+      }
+    }
+    store.close();
+  };
+
   try {
     if (!options.noSocket) {
       socketPath = options.socketPath ?? path.join(store.dataDir, 'farmbus.sock');
-      if (existsSync(socketPath)) rmSync(socketPath, { force: true });
+      // May throw SOCKET_IN_USE; nothing has been bound yet in that case.
+      await assertSocketPathBindable(socketPath);
       const server = makeServer();
-      await listen(server, { path: socketPath, backlog: 128 });
+      try {
+        await listen(server, { path: socketPath, backlog: 128 });
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code === 'EADDRINUSE') {
+          // Someone bound the path between our probe and our bind.  We never
+          // created the socket, so ownsSocket stays false and cleanup will not
+          // remove it.
+          throw new BusError(
+            'SOCKET_IN_USE',
+            `refusing to replace ${socketPath}: another listener took it first`,
+          );
+        }
+        throw error;
+      }
+      ownsSocket = true;
       try {
         chmodSync(socketPath, 0o600);
       } catch {
@@ -259,55 +364,39 @@ export async function serve(options: ServeOptions): Promise<RunningServer> {
     if (servers.length === 0) {
       throw new BusError('INVALID_PARAMS', 'serve needs a unix socket or a tcp port');
     }
+    // Only now, with every listener up, do we advertise the endpoint.
+    const descriptor = {
+      transport: socketPath ? ('unix' as const) : ('tcp' as const),
+      socketPath,
+      tcpPort,
+      pid: process.pid,
+      startedAt: Date.now(),
+    };
+    const existed = existsSync(endpointPath);
+    try {
+      writeFileSync(endpointPath, `${JSON.stringify(descriptor, null, 2)}\n`);
+      // We have just installed this broker's descriptor, so it is ours to
+      // remove on shutdown.
+      ownsEndpoint = true;
+    } catch (error) {
+      // If we created a partial file, do not leave it behind; a pre-existing
+      // file belongs to someone else and is left alone.
+      if (!existed) rmSync(endpointPath, { force: true });
+      throw error;
+    }
   } catch (error) {
-    store.close();
+    // Release exactly what this attempt acquired; the data directory and any
+    // pre-existing files/sockets are left as they were.
+    await fullCleanup();
     throw error;
   }
 
   const endpoint = socketPath ? `unix:${socketPath}` : `tcp:127.0.0.1:${tcpPort}`;
-  writeFileSync(
-    path.join(store.dataDir, 'farmbus.endpoint.json'),
-    `${JSON.stringify(
-      {
-        transport: socketPath ? 'unix' : 'tcp',
-        socketPath,
-        tcpPort,
-        pid: process.pid,
-        startedAt: Date.now(),
-      },
-      null,
-      2,
-    )}\n`,
-  );
 
   let closing: Promise<void> | null = null;
   const close = (): Promise<void> => {
     if (closing) return closing;
-    closing = (async () => {
-      for (const connection of connections) connection.destroy();
-      connections.clear();
-      await Promise.all(
-        servers.map(
-          (server) =>
-            new Promise<void>((resolve) => {
-              server.close(() => resolve());
-            }),
-        ),
-      );
-      try {
-        rmSync(path.join(store.dataDir, 'farmbus.endpoint.json'), { force: true });
-      } catch {
-        // ignore
-      }
-      if (socketPath) {
-        try {
-          rmSync(socketPath, { force: true });
-        } catch {
-          // ignore
-        }
-      }
-      store.close();
-    })();
+    closing = fullCleanup();
     return closing;
   };
 

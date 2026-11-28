@@ -12,6 +12,8 @@ export type BusErrorCode =
   | 'LEASE_SEQ_MISMATCH'
   | 'BODY_TOO_LARGE'
   | 'DATA_DIR_LOCKED'
+  | 'SOCKET_IN_USE'
+  | 'ENDPOINT_FAILED'
   | 'CONFLICT'
   | 'CLIENT_CLOSED'
   | 'REQUEST_TIMEOUT'
